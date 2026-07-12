@@ -2,6 +2,7 @@
 
 use super::*;
 use codex_app_server_protocol::CodexErrorInfo as AppServerCodexErrorInfo;
+use codex_app_server_protocol::RateLimitWindow;
 
 pub(super) const NUDGE_MODEL_SLUG: &str = "gpt-5.4-mini";
 pub(super) const RATE_LIMIT_SWITCH_PROMPT_THRESHOLD: f64 = 90.0;
@@ -157,6 +158,31 @@ enum RateLimitSnapshotSource {
     RollingUpdate,
 }
 
+fn stabilize_rolling_window(
+    previous: Option<&RateLimitWindow>,
+    incoming: &mut Option<RateLimitWindow>,
+    now: i64,
+) {
+    let Some(previous) = previous else {
+        return;
+    };
+    let Some(incoming_window) = incoming.as_mut() else {
+        *incoming = Some(previous.clone());
+        return;
+    };
+    let previous_is_unexpired = previous.resets_at.is_none_or(|reset| reset > now);
+    if !previous_is_unexpired {
+        return;
+    }
+
+    let usage_regressed = incoming_window.used_percent < previous.used_percent;
+    if usage_regressed {
+        *incoming = Some(previous.clone());
+    } else if incoming_window.resets_at != previous.resets_at {
+        incoming_window.resets_at = previous.resets_at;
+    }
+}
+
 impl ChatWidget {
     pub(crate) fn on_rate_limit_snapshot(&mut self, snapshot: Option<RateLimitSnapshot>) {
         self.on_rate_limit_snapshot_from(snapshot, RateLimitSnapshotSource::AccountUsage);
@@ -177,6 +203,22 @@ impl ChatWidget {
                 .limit_id
                 .clone()
                 .unwrap_or_else(|| "codex".to_string());
+            if matches!(source, RateLimitSnapshotSource::RollingUpdate) {
+                let previous = self.latest_rate_limit_snapshots_by_limit_id.get(&limit_id);
+                let now = Local::now().timestamp();
+                stabilize_rolling_window(
+                    previous.and_then(|snapshot| snapshot.primary.as_ref()),
+                    &mut snapshot.primary,
+                    now,
+                );
+                stabilize_rolling_window(
+                    previous.and_then(|snapshot| snapshot.secondary.as_ref()),
+                    &mut snapshot.secondary,
+                    now,
+                );
+            }
+            self.latest_rate_limit_snapshots_by_limit_id
+                .insert(limit_id.clone(), snapshot.clone());
             let limit_label = snapshot
                 .limit_name
                 .clone()
@@ -285,6 +327,7 @@ impl ChatWidget {
             }
         } else {
             self.rate_limit_snapshots_by_limit_id.clear();
+            self.latest_rate_limit_snapshots_by_limit_id.clear();
             self.codex_rate_limit_reached_type = None;
         }
         self.refresh_status_line();

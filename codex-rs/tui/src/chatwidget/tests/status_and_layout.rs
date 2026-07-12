@@ -847,6 +847,252 @@ async fn rolling_rate_limit_snapshot_preserves_prior_individual_limit() {
 }
 
 #[tokio::test]
+async fn rolling_rate_limit_snapshot_rejects_weekly_usage_regression_before_reset() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let reset = Local::now().timestamp() + 7 * 24 * 60 * 60;
+
+    let mut initial = snapshot(/*percent*/ 10.0);
+    initial.secondary = Some(RateLimitWindow {
+        used_percent: 4,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset),
+    });
+    chat.on_rolling_rate_limit_snapshot(initial);
+
+    let mut replayed = snapshot(/*percent*/ 11.0);
+    replayed.secondary = Some(RateLimitWindow {
+        used_percent: 0,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset + 344),
+    });
+    chat.on_rolling_rate_limit_snapshot(replayed);
+
+    let display = chat
+        .rate_limit_snapshots_by_limit_id
+        .get("codex")
+        .expect("rate limits should be cached");
+    assert_eq!(
+        display.primary.as_ref().map(|window| window.used_percent),
+        Some(11.0),
+        "primary and secondary windows should be merged independently"
+    );
+    assert_eq!(
+        display.secondary.as_ref().map(|window| window.used_percent),
+        Some(4.0),
+        "a conflicting rolling snapshot must not reset weekly usage to zero"
+    );
+
+    let mut current = snapshot(/*percent*/ 12.0);
+    current.secondary = Some(RateLimitWindow {
+        used_percent: 5,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset),
+    });
+    chat.on_rolling_rate_limit_snapshot(current);
+
+    let display = chat
+        .rate_limit_snapshots_by_limit_id
+        .get("codex")
+        .expect("rate limits should be cached");
+    assert_eq!(
+        display.secondary.as_ref().map(|window| window.used_percent),
+        Some(5.0)
+    );
+}
+
+#[tokio::test]
+async fn account_rate_limit_snapshot_can_authoritatively_reset_weekly_usage() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let reset = Local::now().timestamp() + 7 * 24 * 60 * 60;
+    let mut initial = snapshot(/*percent*/ 10.0);
+    initial.secondary = Some(RateLimitWindow {
+        used_percent: 4,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset),
+    });
+    chat.on_rolling_rate_limit_snapshot(initial);
+
+    let mut authoritative = snapshot(/*percent*/ 10.0);
+    authoritative.secondary = Some(RateLimitWindow {
+        used_percent: 0,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset + 344),
+    });
+    chat.on_rate_limit_snapshot(Some(authoritative));
+
+    let display = chat
+        .rate_limit_snapshots_by_limit_id
+        .get("codex")
+        .expect("rate limits should be cached");
+    assert_eq!(
+        display.secondary.as_ref().map(|window| window.used_percent),
+        Some(0.0)
+    );
+}
+
+#[tokio::test]
+async fn rolling_rate_limit_snapshot_accepts_usage_reset_after_expiry() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let now = Local::now().timestamp();
+    let mut expired = snapshot(/*percent*/ 10.0);
+    expired.secondary = Some(RateLimitWindow {
+        used_percent: 4,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(now - 1),
+    });
+    chat.on_rolling_rate_limit_snapshot(expired);
+
+    let mut reset = snapshot(/*percent*/ 10.0);
+    reset.secondary = Some(RateLimitWindow {
+        used_percent: 0,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(now + 7 * 24 * 60 * 60),
+    });
+    chat.on_rolling_rate_limit_snapshot(reset);
+
+    let display = chat
+        .rate_limit_snapshots_by_limit_id
+        .get("codex")
+        .expect("rate limits should be cached");
+    assert_eq!(
+        display.secondary.as_ref().map(|window| window.used_percent),
+        Some(0.0)
+    );
+}
+
+#[tokio::test]
+async fn rolling_rate_limit_snapshot_rejects_backward_reset_anchor() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let reset = Local::now().timestamp() + 7 * 24 * 60 * 60;
+    let mut initial = snapshot(/*percent*/ 10.0);
+    initial.secondary = Some(RateLimitWindow {
+        used_percent: 4,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset),
+    });
+    chat.on_rolling_rate_limit_snapshot(initial);
+
+    let mut stale = snapshot(/*percent*/ 11.0);
+    stale.secondary = Some(RateLimitWindow {
+        used_percent: 5,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset - 60),
+    });
+    chat.on_rolling_rate_limit_snapshot(stale);
+
+    let raw = chat
+        .latest_rate_limit_snapshots_by_limit_id
+        .get("codex")
+        .and_then(|snapshot| snapshot.secondary.as_ref())
+        .expect("raw weekly rate limit should be cached");
+    assert_eq!(raw.used_percent, 5);
+    assert_eq!(raw.resets_at, Some(reset));
+}
+
+#[tokio::test]
+async fn rolling_rate_limit_snapshot_keeps_anchor_while_accepting_higher_usage() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let reset = Local::now().timestamp() + 7 * 24 * 60 * 60;
+    let mut initial = snapshot(/*percent*/ 10.0);
+    initial.secondary = Some(RateLimitWindow {
+        used_percent: 4,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset),
+    });
+    chat.on_rolling_rate_limit_snapshot(initial);
+
+    let mut jittered = snapshot(/*percent*/ 11.0);
+    jittered.secondary = Some(RateLimitWindow {
+        used_percent: 5,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset + 344),
+    });
+    chat.on_rolling_rate_limit_snapshot(jittered);
+
+    let raw = chat
+        .latest_rate_limit_snapshots_by_limit_id
+        .get("codex")
+        .and_then(|snapshot| snapshot.secondary.as_ref())
+        .expect("raw weekly rate limit should be cached");
+    assert_eq!(raw.used_percent, 5);
+    assert_eq!(raw.resets_at, Some(reset));
+}
+
+#[tokio::test]
+async fn sparse_rolling_snapshot_does_not_erase_weekly_replay_baseline() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let reset = Local::now().timestamp() + 7 * 24 * 60 * 60;
+    let mut initial = snapshot(/*percent*/ 10.0);
+    initial.secondary = Some(RateLimitWindow {
+        used_percent: 4,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset),
+    });
+    chat.on_rolling_rate_limit_snapshot(initial);
+
+    chat.on_rolling_rate_limit_snapshot(snapshot(/*percent*/ 11.0));
+
+    let mut replayed = snapshot(/*percent*/ 12.0);
+    replayed.secondary = Some(RateLimitWindow {
+        used_percent: 0,
+        window_duration_mins: Some(7 * 24 * 60),
+        resets_at: Some(reset),
+    });
+    chat.on_rolling_rate_limit_snapshot(replayed);
+
+    let display = chat
+        .rate_limit_snapshots_by_limit_id
+        .get("codex")
+        .expect("rate limits should be cached");
+    assert_eq!(
+        display.secondary.as_ref().map(|window| window.used_percent),
+        Some(4.0)
+    );
+}
+
+#[tokio::test]
+async fn rolling_rate_limit_stabilization_is_independent_per_limit_id() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let reset = Local::now().timestamp() + 7 * 24 * 60 * 60;
+    for (limit_id, used_percent) in [("codex", 4), ("codex_other", 20)] {
+        let mut limits = snapshot(/*percent*/ 10.0);
+        limits.limit_id = Some(limit_id.to_string());
+        limits.secondary = Some(RateLimitWindow {
+            used_percent,
+            window_duration_mins: Some(7 * 24 * 60),
+            resets_at: Some(reset),
+        });
+        chat.on_rolling_rate_limit_snapshot(limits);
+    }
+
+    for (limit_id, used_percent) in [("codex", 0), ("codex_other", 25)] {
+        let mut limits = snapshot(/*percent*/ 11.0);
+        limits.limit_id = Some(limit_id.to_string());
+        limits.secondary = Some(RateLimitWindow {
+            used_percent,
+            window_duration_mins: Some(7 * 24 * 60),
+            resets_at: Some(reset),
+        });
+        chat.on_rolling_rate_limit_snapshot(limits);
+    }
+
+    assert_eq!(
+        chat.rate_limit_snapshots_by_limit_id["codex"]
+            .secondary
+            .as_ref()
+            .map(|window| window.used_percent),
+        Some(4.0)
+    );
+    assert_eq!(
+        chat.rate_limit_snapshots_by_limit_id["codex_other"]
+            .secondary
+            .as_ref()
+            .map(|window| window.used_percent),
+        Some(25.0)
+    );
+}
+
+#[tokio::test]
 async fn rate_limit_snapshot_updates_and_retains_plan_type() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
